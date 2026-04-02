@@ -782,7 +782,7 @@ def handle(event_id, to_index, from_index, body_length, body):
     elif event_id == 5: # command
         handle_command()
     elif event_id == 7: # chat
-        handle_chat()
+        handle_chat(to_index, from_index, body_length, body)
 
 def handle_echo(to_index, from_index, body): # detect if messages sent are out on the network now
     if DEBUG == True:
@@ -804,8 +804,32 @@ def handle_echo(to_index, from_index, body): # detect if messages sent are out o
 def handle_command(command_index):
     pass
 
-def handle_chat(body):
-    pass
+def handle_chat(to_index, from_index, body_length, body):
+    global ch_state, ch_opp, ch_sr, ch_sc
+    if body_length < 1:
+        return
+    msg_type = body[0]
+    if msg_type == CH_CHALLENGE:
+        if ch_state == CH_IDLE:
+            ch_opp = from_index
+            ch_state = CH_THEIR
+            ch_setup()
+            tx_checkers(from_index, serial, CH_ACCEPT, 0, 0, 0, 0, 255, 255)
+    elif msg_type == CH_ACCEPT:
+        if ch_state == CH_IDLE:
+            ch_opp = from_index
+            ch_state = CH_MY
+    elif msg_type == CH_MOVE:
+        if from_index == ch_opp and ch_state == CH_THEIR and body_length >= 7:
+            fr = body[1]; fc = body[2]; tr = body[3]; tc = body[4]
+            capr = body[5] if body[5] != 255 else -1
+            capc = body[6] if body[6] != 255 else -1
+            ch_do_move(fr, fc, tr, tc, capr, capc)
+            ch_state = CH_MY
+            if ch_winner(): ch_state = CH_OVER
+    elif msg_type == CH_FORFEIT:
+        if from_index == ch_opp:
+            ch_state = CH_OVER
 
 def handle_page(to_index, from_index, body):
     if DEBUG == True:
@@ -1005,6 +1029,25 @@ def get_event_id():
 ##
 #   TX Packet Tools
 ##
+
+def tx_min(from_index):
+    write_packet(4, 0, from_index, bytearray(32))
+    tx(32)
+
+def tx_spam(from_index, alias, text):
+    full_body = bytearray(32)
+    full_body[0:16] = alias
+    full_body[16:32] = text
+    write_packet(4, 0, from_index, full_body)
+    tx(32)
+
+def tx_founder_spam(to_index, from_index, alias, text):
+    full_body = bytearray(32)
+    full_body[0:16] = alias
+    full_body[16:32] = text
+    write_packet(3, to_index, from_index, full_body)
+    tx(32)
+
 
 def tx_page(to_index, from_index, alias, body):
     full_body = bytearray(32)
@@ -1639,17 +1682,26 @@ def handle_sw_0_i():
 def handle_sw_1_i():
     if mode == 0:
         mode_init(1) # >> alias
+    elif mode == 5:
+        ch_deselect()
     else:
         mode_init(0) # cancel and return to idle
 def handle_sw_1_u():
     if mode == 0: # idle
         mode_init(2) # >> inbox
+    elif mode == 2:
+        mode_init(5) # >> checkers
+    elif mode == 5:
+        ch_cursor_move(-1, 0)
     elif mode == 1: # alias
         alias_cursor_left()
     elif mode == 4: # compose_2
         compose_2_cursor_left()
 def handle_sw_1_d():
-    shift_key()
+    if mode == 5:
+        ch_cursor_move(1, 0)
+    else:
+        shift_key()
 def handle_sw_2_i():
     if mode == 0: # idle
         mode_init(3) # >> compose_1
@@ -1661,16 +1713,22 @@ def handle_sw_2_i():
         mode_init(4) # >> compose_2
     elif mode == 4: # compose_2
         compose_2_cursor_right()
+    elif mode == 5:
+        ch_select()
 def handle_sw_2_u():
     if mode == 0: # idle
         mode_init(3) # >> compose_1
     elif mode == 3: # compose_1
         compose_1_previous_contact()
+    elif mode == 5:
+        ch_cursor_move(0, -1)
 def handle_sw_2_d():
     if mode == 0: # idle
         mode_init(3) # >> compose_1
     elif mode == 3: # compose_1
         compose_1_next_contact()
+    elif mode == 5:
+        ch_cursor_move(0, 1)
 
 def shift_key():
     global mode, characterset_option
@@ -1700,6 +1758,8 @@ def mode_handler():
         compose_1_animate()
     elif mode == 4: # compose page 2
         compose_2_animate()
+    elif mode == 5:
+        checkers_animate()
     flip()
 
 def mode_init(mode_index):
@@ -1725,6 +1785,9 @@ def mode_init(mode_index):
     elif mode_index == 4:
         mode = 4
         compose_2_init()
+    elif mode_index == 5:
+        mode = 5
+        checkers_init()
 
 ##
 #	idle app
@@ -1939,6 +2002,10 @@ def inbox_mark_read():
     write_inbox_unread(inbox_memory_index, 2)
 
 ##
+#   checkers app - see Checkers section below for implementation
+##
+
+##
 #	queue driver
 ##
 
@@ -2087,6 +2154,296 @@ def init():
     mode_init(0)
 
 ##
+#   Checkers
+##
+
+CH_EMPTY = 0
+CH_P1    = 1   # my pieces (move up, row 7->0)
+CH_P2    = 2   # opponent pieces (move down, row 0->7)
+CH_P1K   = 3
+CH_P2K   = 4
+
+CH_CHALLENGE = 0
+CH_ACCEPT    = 1
+CH_MOVE      = 2
+CH_FORFEIT   = 3
+
+CH_IDLE  = 0   # waiting for opponent
+CH_WAIT  = 1   # challenge sent, waiting for accept
+CH_MY    = 2   # my turn
+CH_THEIR = 3   # opponent's turn
+CH_OVER  = 4   # game over
+
+ch_board  = bytearray(64)
+ch_cr     = 7
+ch_cc     = 1
+ch_sr     = -1
+ch_sc     = -1
+ch_state  = CH_IDLE
+ch_opp    = 0
+ch_forfeit_sel = False
+
+def ch_setup():
+    global ch_board
+    ch_board = bytearray(64)
+    for r in range(3):
+        for c in range(8):
+            if (r + c) % 2 == 1:
+                ch_board[r * 8 + c] = CH_P2
+    for r in range(5, 8):
+        for c in range(8):
+            if (r + c) % 2 == 1:
+                ch_board[r * 8 + c] = CH_P1
+
+def ch_moves(r, c):
+    piece = ch_board[r * 8 + c]
+    result = []
+    if piece == CH_EMPTY:
+        return result
+    if piece == CH_P1:
+        dirs = [(-1, -1), (-1, 1)]
+    elif piece == CH_P2:
+        dirs = [(1, -1), (1, 1)]
+    else:
+        dirs = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    for dr, dc in dirs:
+        tr = r + dr; tc = c + dc
+        if 0 <= tr < 8 and 0 <= tc < 8:
+            if ch_board[tr * 8 + tc] == CH_EMPTY:
+                result.append((tr, tc, -1, -1))
+            else:
+                target = ch_board[tr * 8 + tc]
+                enemy = (piece in (CH_P1, CH_P1K) and target in (CH_P2, CH_P2K)) or \
+                        (piece in (CH_P2, CH_P2K) and target in (CH_P1, CH_P1K))
+                if enemy:
+                    jr = tr + dr; jc = tc + dc
+                    if 0 <= jr < 8 and 0 <= jc < 8 and ch_board[jr * 8 + jc] == CH_EMPTY:
+                        result.append((jr, jc, tr, tc))
+    return result
+
+def ch_do_move(fr, fc, tr, tc, capr, capc):
+    global ch_board
+    piece = ch_board[fr * 8 + fc]
+    ch_board[fr * 8 + fc] = CH_EMPTY
+    if capr >= 0:
+        ch_board[capr * 8 + capc] = CH_EMPTY
+    if piece == CH_P1 and tr == 0:
+        piece = CH_P1K
+    elif piece == CH_P2 and tr == 7:
+        piece = CH_P2K
+    ch_board[tr * 8 + tc] = piece
+
+def ch_winner():
+    has_p1 = False; has_p2 = False
+    for i in range(64):
+        if ch_board[i] in (CH_P1, CH_P1K): has_p1 = True
+        if ch_board[i] in (CH_P2, CH_P2K): has_p2 = True
+    if not has_p1: return 2
+    if not has_p2: return 1
+    return 0
+
+def ch_draw():
+    global screen_buffer, ch_cr, ch_cc, ch_sr, ch_sc, ch_forfeit_sel, ch_state
+    for i in range(528):
+        screen_buffer[i] = 0
+    valid_dests = []
+    if ch_sr >= 0:
+        for tr, tc, capr, capc in ch_moves(ch_sr, ch_sc):
+            valid_dests.append((tr, tc))
+    for r in range(8):
+        for c in range(8):
+            x = c * 16
+            y = r * 4
+            piece = ch_board[r * 8 + c]
+            is_dark = (r + c) % 2 == 1
+            # dark square: faint top and bottom rail
+            if is_dark:
+                for px in range(0, 16, 4):
+                    pset(x + px, y, 1)
+                    pset(x + px, y + 3, 1)
+            # draw piece
+            if piece in (CH_P1, CH_P1K):
+                for px in range(4, 12):
+                    pset(x + px, y + 1, 1)
+                    pset(x + px, y + 2, 1)
+                if piece == CH_P1K:
+                    pset(x + 7, y + 1, 0); pset(x + 8, y + 1, 0)
+            elif piece in (CH_P2, CH_P2K):
+                for px in range(4, 12):
+                    pset(x + px, y + 1, 1)
+                for px in range(4, 12, 2):
+                    pset(x + px, y + 2, 1)
+                if piece == CH_P2K:
+                    pset(x + 7, y + 2, 0); pset(x + 8, y + 2, 0)
+            # valid destination marker
+            if (r, c) in valid_dests:
+                for px in range(0, 16, 2):
+                    pset(x + px, y + 3, 1)
+            # selected piece border (solid)
+            if ch_sr == r and ch_sc == c:
+                for px in range(16):
+                    pset(x + px, y, 1); pset(x + px, y + 3, 1)
+                for py in range(4):
+                    pset(x, y + py, 1); pset(x + 15, y + py, 1)
+            # cursor border (dashed), skip if selected
+            elif ch_cr == r and ch_cc == c:
+                for px in range(0, 16, 2):
+                    pset(x + px, y, 1); pset(x + px, y + 3, 1)
+                for py in range(0, 4, 2):
+                    pset(x, y + py, 1); pset(x + 15, y + py, 1)
+    # forfeit column x=128..131
+    if ch_forfeit_sel:
+        for py in range(32):
+            pset(128, py, 1); pset(131, py, 1)
+        for px in range(128, 132):
+            pset(px, 0, 1); pset(px, 31, 1)
+    else:
+        for py in range(0, 32, 4):
+            pset(130, py, 1)
+    # game over: fill forfeit col solid
+    if ch_state == CH_OVER:
+        for py in range(32):
+            for px in range(128, 132):
+                pset(px, py, 1)
+
+def tx_checkers(to_index, from_index, msg_type, fr, fc, tr, tc, capr, capc):
+    body = bytearray(32)
+    body[0] = msg_type
+    body[1] = fr & 0xff
+    body[2] = fc & 0xff
+    body[3] = tr & 0xff
+    body[4] = tc & 0xff
+    body[5] = capr & 0xff  # 255 = no capture
+    body[6] = capc & 0xff
+    write_packet(7, to_index, from_index, body)
+    tx(32)
+
+def ch_init():
+    global ch_cr, ch_cc, ch_sr, ch_sc, ch_state, ch_opp, ch_forfeit_sel
+    ch_cr = 7; ch_cc = 1
+    ch_sr = -1; ch_sc = -1
+    ch_state = CH_IDLE
+    ch_opp = 0
+    ch_forfeit_sel = False
+    ch_setup()
+    tx_checkers(0, serial, CH_CHALLENGE, 0, 0, 0, 0, 255, 255)
+
+def ch_cursor_move(dr, dc):
+    global ch_cr, ch_cc, ch_forfeit_sel
+    new_c = ch_cc + dc
+    if new_c > 7:
+        ch_forfeit_sel = True
+        return
+    ch_forfeit_sel = False
+    new_r = ch_cr + dr
+    if 0 <= new_r < 8: ch_cr = new_r
+    if 0 <= new_c < 8: ch_cc = new_c
+
+def ch_select():
+    global ch_sr, ch_sc, ch_state, ch_opp, ch_forfeit_sel
+    if ch_forfeit_sel:
+        tx_checkers(ch_opp, serial, CH_FORFEIT, 0, 0, 0, 0, 255, 255)
+        ch_state = CH_OVER
+        ch_forfeit_sel = False
+        return
+    if ch_state != CH_MY:
+        return
+    if ch_sr < 0:
+        piece = ch_board[ch_cr * 8 + ch_cc]
+        if piece in (CH_P1, CH_P1K) and ch_moves(ch_cr, ch_cc):
+            ch_sr = ch_cr; ch_sc = ch_cc
+    else:
+        for tr, tc, capr, capc in ch_moves(ch_sr, ch_sc):
+            if tr == ch_cr and tc == ch_cc:
+                ch_do_move(ch_sr, ch_sc, tr, tc, capr, capc)
+                tx_checkers(ch_opp, serial, CH_MOVE, ch_sr, ch_sc, tr, tc,
+                            capr if capr >= 0 else 255, capc if capc >= 0 else 255)
+                ch_sr = -1; ch_sc = -1
+                ch_state = CH_THEIR
+                if ch_winner(): ch_state = CH_OVER
+                return
+        ch_sr = -1; ch_sc = -1
+
+def ch_deselect():
+    global ch_sr, ch_sc
+    ch_sr = -1; ch_sc = -1
+
+def checkers_init():
+    ch_init()
+
+def checkers_animate():
+    ch_draw()
+
+##
+#   Spam Driver
+##
+
+spam_names = [
+    b"PRINCE AKEEM    ",
+    b"MICROSOFT INC   ",
+    b"FREE MONEY 4 U  ",
+    b"NIGERIAN PRINCE ",
+    b"YOU ARE WINNER! ",
+    b"DR JOHN SMITH   ",
+    b"FREE GIFT INSIDE",
+    b"LOTTO WINNINGS  ",
+    b"CLAIMS DEPT     ",
+    b"INFO@INFONET.COM",
+    b"ENLARGEYOURSELF ",
+    b"DEAR FRIEND     ",
+    b"BANK OF NIGERIA ",
+    b"NOREPLY@BANK.NET",
+    b"SYSTEM ADMIN    ",
+    b"LUCKY STAR LOTTO",
+    b"WEIGHT LOSS GURU",
+    b"ACCOUNT SERVICES",
+    b"CYBER LOVE ANGEL",
+    b"ILOVEYOU.EXE    ",
+    b"MR JAMES OKAFOR ",
+    b"SECURITY NOTICE ",
+    b"REWARD CENTER   ",
+    b"PILLS4LESS.COM  ",
+    b"HOT LOCAL MOMS  ",
+]
+
+spam_subjects = [
+    b"YOU HAVE WON!!! ",
+    b"FREE MONEY NOW! ",
+    b"ACT NOW LIMITED ",
+    b"CLICK HERE NOW! ",
+    b"MAKE $$ FAST!!! ",
+    b"$1000 GIFT CARD ",
+    b"LOSE 50LBS FAST ",
+    b"HOT SINGLES AREA",
+    b"CONGRATULATIONS!",
+    b"UNCLAIM PRIZE!!!",
+    b"WORK FROM HOME! ",
+    b"RE: YOUR ACCOUNT",
+    b"ONLINE PHARMACY ",
+    b"GET RICH QUICK! ",
+    b"U HAVE 1 MESSAGE",
+    b"DONT DELETE THIS",
+    b"FWD:FWD:FWD:READ",
+    b"AS SEEN ON TV!! ",
+    b"VIRUS WARNING!!!",
+    b"YOU OWE ME MONEY",
+    b"SECRET ADMIRER  ",
+    b"WIN A FREE NOKIA",
+    b"HELO I AM PRINCE",
+    b"SEND THIS TO 10 ",
+    b"YOUR PC IS HACKD",
+    b"DOCTORS HATE HIM",
+    b"REPLY ASAP URGNT",
+    b"CASHBACK AWARDED",
+    b"ILOVEYOU.VBS    ",
+    b"1 WEIRD OLD TIP!",
+    b"HAIR LOSS CURE! ",
+    b"MORTGAGE RATES! ",
+    b"CHANGE UR LIFE! ",
+    b"MAKE MILLIONS!! ",
+]
+
+##
 #	Main Entry
 ##
 
@@ -2094,9 +2451,32 @@ DEBUG = True
 
 init()
 
+spam_id = 26
+flood_counter = 0
+
+founder_id = 1
+flipv = 1
+
 while True:
     gc.collect()
     ui_handler()
     mode_handler()
     network_step()
     if random.getrandbits(2) == 0: queue_step()
+    flood_counter += 1
+    if flood_counter >= 2:
+        flood_counter = 0
+        name = spam_names[random.getrandbits(5) % len(spam_names)]
+        subject = spam_subjects[random.getrandbits(6) % len(spam_subjects)]
+        if flipv < 6:
+            tx_founder_spam(founder_id, spam_id, name, subject)
+            founder_id += 1
+            if founder_id > 25:
+                founder_id = 1
+            flipv += 1
+        else:
+            tx_spam(spam_id, name, subject)
+            spam_id += 1
+            if spam_id > 700:
+                spam_id = 26
+            flipv = 0
